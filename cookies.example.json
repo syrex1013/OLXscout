@@ -1,0 +1,11 @@
+[
+  {
+    "name": "your_cookie_name",
+    "value": "your_cookie_value",
+    "domain": ".olx.pl",
+    "path": "/",
+    "httpOnly": false,
+    "secure": true,
+    "expirationDate": 1893456000
+  }
+]
