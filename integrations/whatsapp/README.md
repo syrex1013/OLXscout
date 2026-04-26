@@ -82,6 +82,72 @@ npm run build:whatsapp
 npm run start:whatsapp
 ```
 
+## One-Command Automation
+
+Bootstrap (install + build everything):
+
+```bash
+npm run bootstrap:whatsapp
+```
+
+Production runner (auto-install, auto-build, auto-start webhook + cloudflared):
+
+```bash
+npm run prod:whatsapp
+```
+
+What `prod:whatsapp` does:
+- installs dependencies
+- builds app and WhatsApp integration
+- starts WhatsApp webhook server
+- starts cloudflared tunnel
+
+## Static Cloudflare URL (Production)
+
+For a stable webhook URL, use a named tunnel.
+
+Option A (recommended): token-based named tunnel
+
+```bash
+cloudflared tunnel create olxscout-whatsapp
+cloudflared tunnel route dns olxscout-whatsapp whatsapp.olxscout.your-domain.com
+cloudflared tunnel token olxscout-whatsapp
+```
+
+Set token in environment:
+
+```bash
+export CLOUDFLARED_TUNNEL_TOKEN='<token-from-command>'
+```
+
+Then run:
+
+```bash
+npm run prod:whatsapp
+```
+
+Option B: config file named tunnel
+
+1. Copy:
+
+```bash
+cp integrations/whatsapp/cloudflared/config.yml.example integrations/whatsapp/cloudflared/config.yml
+```
+
+2. Fill `tunnel`, `credentials-file`, and `hostname`.
+3. Run `npm run prod:whatsapp`.
+
+If no token/config is provided, script falls back to temporary `trycloudflare.com` URL (not static).
+
+## Production Checklist
+
+- Use long-lived Meta system user token (not temporary API setup token).
+- Use static named Cloudflare tunnel URL for webhook callback.
+- Keep `integrations/whatsapp/.env` out of git (already ignored).
+- Keep cloudflared config with secrets out of git (already ignored).
+- Monitor `logs/whatsapp-log.txt`.
+- Configure process manager (systemd/pm2) if you want auto-restart on host reboot.
+
 ## Webhook Setup (Meta)
 
 1. In Meta Developers, configure webhook callback URL:

@@ -1,0 +1,7 @@
+tunnel: YOUR_TUNNEL_ID
+credentials-file: /ABSOLUTE/PATH/TO/YOUR/YOUR_TUNNEL_ID.json
+
+ingress:
+  - hostname: whatsapp.olxscout.your-domain.com
+    service: http://localhost:3001
+  - service: http_status:404

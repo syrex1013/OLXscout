@@ -1,5 +1,6 @@
 node_modules/
 dist/
+dist-whatsapp/
 logs/
 results.csv
 cookies.json
@@ -13,3 +14,4 @@ pnpm-debug.log*
 integrations/whatsapp/.env
 integrations/whatsapp/data/settings.json
 integrations/whatsapp/data/history.json
+integrations/whatsapp/cloudflared/config.yml

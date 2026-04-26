@@ -10,7 +10,9 @@
     "start": "node ./dist/index.js",
     "build": "tsc",
     "build:whatsapp": "tsc -p integrations/whatsapp/tsconfig.json",
-    "start:whatsapp": "node ./dist-whatsapp/integrations/whatsapp/server.js"
+    "start:whatsapp": "node ./dist-whatsapp/integrations/whatsapp/server.js",
+    "bootstrap:whatsapp": "bash ./scripts/whatsapp-bootstrap.sh",
+    "prod:whatsapp": "bash ./scripts/whatsapp-prod.sh"
   },
   "dependencies": {
     "chalk": "^5.3.0",
