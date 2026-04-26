@@ -4,10 +4,10 @@ import { program } from 'commander';
 import puppeteer, { Page, Browser } from 'puppeteer';
 import chalk from 'chalk';
 import Table from 'cli-table3';
-import ora from 'ora';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
+import readline from 'node:readline';
 import { createLogger, format, transports } from 'winston';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -15,6 +15,30 @@ const LOG_MODULE = 'app';
 
 let browserRef: Browser | null = null;
 let isShuttingDown = false;
+let liveStatusText = '';
+let liveStatusEnabled = false;
+
+const clearLiveStatusLine = () => {
+  if (!liveStatusEnabled || !process.stdout.isTTY) return;
+  readline.clearLine(process.stdout, 0);
+  readline.cursorTo(process.stdout, 0);
+};
+
+const renderLiveStatusLine = () => {
+  if (!liveStatusEnabled || !process.stdout.isTTY || !liveStatusText) return;
+  clearLiveStatusLine();
+  process.stdout.write(chalk.dim(`ℹ  ${liveStatusText}`));
+};
+
+const printWithLiveStatus = (message: string) => {
+  if (!liveStatusEnabled || !process.stdout.isTTY) {
+    console.log(message);
+    return;
+  }
+  clearLiveStatusLine();
+  process.stdout.write(`${message}\n`);
+  renderLiveStatusLine();
+};
 
 const cleanup = async () => {
   if (isShuttingDown) return;
@@ -25,7 +49,6 @@ const cleanup = async () => {
       await browserRef.close();
     } catch {}
   }
-  statsSpinner?.stop();
   process.exit(130);
 };
 
@@ -59,6 +82,7 @@ interface Listing {
 interface ScrapeOptions {
   url: string | null;
   query: string | null;
+  category: string | null;
   cookiesPath: string;
   minPrice: number | null;
   maxPrice: number | null;
@@ -67,12 +91,14 @@ interface ScrapeOptions {
   keywords: string;
   excluded: string;
   csvFlag: boolean;
+  setSeenCount: (seen: number) => void;
   updateStats: () => void;
 }
 
 interface CliOptions {
   query?: string;
   url?: string;
+  category?: string;
   minPrice: number | null;
   maxPrice: number | null;
   price: number | null;
@@ -148,23 +174,113 @@ const geoCache: Record<string, Coordinates | null> = {};
 const routeCache: Record<string, { km: number | null; minutes: number | null } | null> = {};
 const listingGeoCache: Record<string, Coordinates | null> = {};
 
+interface OlxCategory {
+  slug: string;
+  path: string;
+  label: string;
+}
+
+const fetchJsonWithTimeout = async (url: string, headers: Record<string, string>, timeoutMs = 10000) => {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const response = await fetch(url, {
+      headers,
+      signal: controller.signal,
+    });
+    if (!response.ok) return null;
+    return await response.json();
+  } finally {
+    clearTimeout(timeout);
+  }
+};
+
+const parseCoordsFromResults = (data: any): Coordinates | null => {
+  const hit = Array.isArray(data) ? data[0] : null;
+  if (!hit) return null;
+  const lat = Number.parseFloat(String(hit.lat));
+  const lon = Number.parseFloat(String(hit.lon));
+  if (!Number.isFinite(lat) || !Number.isFinite(lon)) return null;
+  return { lat, lon };
+};
+
+const parseCoordsFromGeocodeMaps = (data: any): Coordinates | null => {
+  return parseCoordsFromResults(data);
+};
+
+const parseCoordsFromOpenMeteo = (data: any): Coordinates | null => {
+  const hit = Array.isArray(data?.results) ? data.results[0] : null;
+  if (!hit) return null;
+  const lat = Number.parseFloat(String(hit.latitude));
+  const lon = Number.parseFloat(String(hit.longitude));
+  if (!Number.isFinite(lat) || !Number.isFinite(lon)) return null;
+  return { lat, lon };
+};
+
+const parseCoordsFromPhoton = (data: any): Coordinates | null => {
+  const feature = data?.features?.[0];
+  const lon = Number.parseFloat(String(feature?.geometry?.coordinates?.[0]));
+  const lat = Number.parseFloat(String(feature?.geometry?.coordinates?.[1]));
+  if (!Number.isFinite(lat) || !Number.isFinite(lon)) return null;
+  return { lat, lon };
+};
+
 const geocode = async (place: string): Promise<Coordinates | null> => {
   const key = place.toLowerCase();
   if (geoCache[key] !== undefined) return geoCache[key];
-  await delay(1200);
-  try {
-    const res = await fetch(
-      `https://nominatim.openstreetmap.org/search?q=${encodeURIComponent(place + ', Poland')}&format=json&limit=1`,
-      { headers: { 'Accept-Language': 'pl', 'User-Agent': 'olx-cli-scraper/1.0' } }
-    );
-    const data = await res.json();
-    const coords = data[0] ? { lat: +data[0].lat, lon: +data[0].lon } : null;
-    geoCache[key] = coords;
-    return coords;
-  } catch {
-    geoCache[key] = null;
-    return null;
+
+  const headers = {
+    'Accept-Language': 'pl',
+    'User-Agent': 'olx-cli-scraper/1.0',
+  };
+  const placeTrimmed = place.trim();
+  const queries = [placeTrimmed, `${placeTrimmed}, Polska`, `${placeTrimmed}, Poland`];
+  const providers = [
+    {
+      name: 'nominatim',
+      buildUrl: (q: string) =>
+        `https://nominatim.openstreetmap.org/search?q=${encodeURIComponent(q)}&format=json&limit=1`,
+      parse: parseCoordsFromResults,
+    },
+    {
+      name: 'geocode.maps.co',
+      buildUrl: (q: string) =>
+        `https://geocode.maps.co/search?q=${encodeURIComponent(q)}&country=PL`,
+      parse: parseCoordsFromGeocodeMaps,
+    },
+    {
+      name: 'open-meteo',
+      buildUrl: (q: string) =>
+        `https://geocoding-api.open-meteo.com/v1/search?name=${encodeURIComponent(q)}&count=1&language=pl`,
+      parse: parseCoordsFromOpenMeteo,
+    },
+    {
+      name: 'photon',
+      buildUrl: (q: string) =>
+        `https://photon.komoot.io/api/?q=${encodeURIComponent(q)}&lang=pl&limit=1`,
+      parse: parseCoordsFromPhoton,
+    },
+  ] as const;
+
+  for (const q of queries) {
+    for (const provider of providers) {
+      await delay(500);
+      try {
+        const data = await fetchJsonWithTimeout(provider.buildUrl(q), headers);
+        const coords = provider.parse(data);
+        if (coords) {
+          geoCache[key] = coords;
+          return coords;
+        }
+      } catch {
+        logger.warn(`Geocoding provider ${provider.name} failed for "${q}"`, { module: 'geo' });
+      }
+    }
   }
+
+  logger.warn(`Geocoding failed for place "${placeTrimmed}"`, { module: 'geo' });
+  geoCache[key] = null;
+  return null;
 };
 
 const geocodeHome = async (location: string): Promise<Coordinates | null> => {
@@ -323,10 +439,102 @@ const getNextUrl = async (page: Page): Promise<string | null> => {
   });
 };
 
+const sanitizeCategoryInput = (raw: string | null | undefined): string | null => {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  return trimmed
+    .replace(/^https?:\/\/www\.olx\.pl\//i, '')
+    .replace(/^\/+/, '')
+    .replace(/\/+$/, '');
+};
+
+const cleanCategoryLabel = (htmlSnippet: string): string => {
+  return htmlSnippet
+    .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+    .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/\.css-[^{]+\{[^}]+\}/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+};
+
+const buildBlockedCategorySlugs = (): Set<string> => {
+  return new Set([
+    'konto',
+    'obserwowane',
+    'mojolx',
+    'pomoc',
+    'regulamin',
+    'o-nas',
+    'kontakt',
+    'blog',
+    'car-insurance',
+    'sitemap',
+    'popularne',
+  ]);
+};
+
+const fetchOlxCategories = async (): Promise<OlxCategory[]> => {
+  try {
+    const response = await fetch('https://www.olx.pl/', {
+      headers: { 'User-Agent': 'olx-cli-scraper/1.0' },
+    });
+    if (!response.ok) return [];
+    const html = await response.text();
+
+    const linkRegex = /<a[^>]+href="(\/[a-z0-9-]+\/)"[^>]*>([\s\S]*?)<\/a>/gi;
+    const categories = new Map<string, OlxCategory>();
+    const blockedSlugs = buildBlockedCategorySlugs();
+
+    let match: RegExpExecArray | null;
+    while ((match = linkRegex.exec(html)) !== null) {
+      const href = match[1];
+      const slug = href.replace(/\//g, '');
+      if (!slug || blockedSlugs.has(slug) || categories.has(slug)) continue;
+
+      const label = cleanCategoryLabel(match[2]);
+      if (!label || label.length < 2) continue;
+
+      categories.set(slug, {
+        slug,
+        path: slug,
+        label,
+      });
+    }
+
+    return Array.from(categories.values()).sort((a, b) => a.label.localeCompare(b.label, 'pl'));
+  } catch {
+    return [];
+  }
+};
+
+const resolveCategoryPath = (raw: string | null | undefined, categories: OlxCategory[]): string | null => {
+  const normalized = sanitizeCategoryInput(raw);
+  if (!normalized) return null;
+
+  if (/^\d+$/.test(normalized)) {
+    const idx = Number.parseInt(normalized, 10);
+    if (!Number.isFinite(idx) || idx < 1 || idx > categories.length) {
+      throw new Error(`Invalid --category number "${normalized}". Use 1-${categories.length}.`);
+    }
+    return categories[idx - 1].path;
+  }
+
+  const directMatch = categories.find(c => c.path === normalized || c.slug === normalized);
+  return directMatch ? directMatch.path : normalized;
+};
+
 // ── Scraper core ──────────────────────────────────────────────────────────────
 
-const scrape = async ({ url, query, cookiesPath, minPrice, maxPrice, maxRange, home, keywords, excluded, csvFlag, updateStats }: ScrapeOptions) => {
-  const urlToScrape = url || (query ? `https://www.olx.pl/elektronika/q-${encodeURIComponent(query)}/` : null);
+const scrape = async ({ url, query, category, cookiesPath, minPrice, maxPrice, maxRange, home, keywords, excluded, csvFlag, setSeenCount, updateStats }: ScrapeOptions) => {
+  const normalizedCategory = sanitizeCategoryInput(category);
+  const queryPath = query ? `q-${encodeURIComponent(query)}/` : null;
+  const urlToScrape = url || (queryPath
+    ? (normalizedCategory
+      ? `https://www.olx.pl/${normalizedCategory}/${queryPath}`
+      : `https://www.olx.pl/${queryPath}`)
+    : null);
   
   if (!urlToScrape) {
     throw new Error('You must provide either a --url or a --query parameter.');
@@ -336,7 +544,7 @@ const scrape = async ({ url, query, cookiesPath, minPrice, maxPrice, maxRange, h
 
   if (csvFlag) {
     initCsv();
-    console.log(chalk.dim(`   CSV: ${csvPath}`));
+    printWithLiveStatus(chalk.dim(`   CSV: ${csvPath}`));
   }
   
   // Load cookies
@@ -353,17 +561,22 @@ const scrape = async ({ url, query, cookiesPath, minPrice, maxPrice, maxRange, h
   }
 
   // Geocode home location
-  console.log(chalk.dim(`   Geocoding home location "${home}"…`));
-  const homeCoords = await geocodeHome(home);
+  printWithLiveStatus(chalk.dim(`   Geocoding home location "${home}"…`));
+  let homeCoords = await geocodeHome(home);
   if (!homeCoords) {
-    console.error(chalk.red(`✖  Could not geocode home location: "${home}"`));
-    process.exit(1);
+    if (maxRange !== null) {
+      console.error(chalk.red(`✖  Could not geocode home location: "${home}" (required when --range is used)`));
+      process.exit(1);
+    }
+    console.warn(chalk.yellow(`⚠  Could not geocode home location: "${home}" — continuing without distance calculations`));
+    logger.warn(`Home geocoding failed for "${home}". Continuing without distance filters.`, { module: 'geo' });
+  } else {
+    printWithLiveStatus(chalk.dim(`   Home: ${home} → ${homeCoords.lat.toFixed(4)}, ${homeCoords.lon.toFixed(4)}`));
+    logger.info(`Home geocoded to ${homeCoords.lat.toFixed(4)}, ${homeCoords.lon.toFixed(4)}`, { module: 'geo' });
   }
-  console.log(chalk.dim(`   Home: ${home} → ${homeCoords.lat.toFixed(4)}, ${homeCoords.lon.toFixed(4)}`));
-  logger.info(`Home geocoded to ${homeCoords.lat.toFixed(4)}, ${homeCoords.lon.toFixed(4)}`, { module: 'geo' });
 
   // Launch Puppeteer
-  console.log(chalk.dim('   Launching browser…'));
+  printWithLiveStatus(chalk.dim('   Launching browser…'));
   browserRef = await puppeteer.launch({
     headless: true,
     args: ['--no-sandbox', '--disable-setuid-sandbox'],
@@ -402,11 +615,12 @@ const scrape = async ({ url, query, cookiesPath, minPrice, maxPrice, maxRange, h
 
     const items = await parseItems(page);
     if (!items.length) {
-      console.log(chalk.dim(`   Page ${pageNum}: no listings found — stopping`));
+      printWithLiveStatus(chalk.dim(`   Page ${pageNum}: no listings found — stopping`));
       logger.info(`Page ${pageNum} has no listings - stopping`, { module: 'scrape' });
       break;
     }
     totalSeen += items.length;
+    setSeenCount(totalSeen);
     updateStats();
     logger.info(`Page ${pageNum} parsed ${items.length} listings from ${pageUrl}`, { module: 'scrape' });
 
@@ -456,7 +670,7 @@ const scrape = async ({ url, query, cookiesPath, minPrice, maxPrice, maxRange, h
       const distStr = dist?.km != null ? `${dist.km} km` : 'unknown';
       const durationStr = dist?.minutes != null ? `${dist.minutes} min` : '';
 
-      console.log(
+      printWithLiveStatus(
         chalk.green('✔ ') +
         chalk.bold(item.title) + '\n' +
         chalk.cyan(`  ${item.priceRaw}`) +
@@ -491,12 +705,19 @@ const scrape = async ({ url, query, cookiesPath, minPrice, maxPrice, maxRange, h
 
 // ── CLI definition ────────────────────────────────────────────────────────────
 
+const olxCategories = await fetchOlxCategories();
+const categoryHelpText = olxCategories.length
+  ? olxCategories.map((c, idx) => `  ${idx + 1}. ${c.path} (${c.label})`).join('\n')
+  : '  (could not fetch categories from olx.pl right now)';
+
 program
   .name('olx-scraper')
   .description('Scrape OLX.pl listings with price, distance and location filters')
   .version('1.0.0')
   .option('-q, --query <text>',
     'Search query (used if --url is not provided)')
+  .option('--category <slug>',
+    'Optional OLX category number from list below (or slug/path), used with --query')
   .option('-u, --url <url>',
     'Exact OLX search URL to scrape (overrides --query)')
   .option('--min-price <number>',
@@ -523,14 +744,18 @@ program
     'Show full title and location in summary table (no truncation)', false)
   .addHelpText('after', `
 Examples:
-  $ olx-scraper --query "laptop" --min-price 1000 --max-price 2000 --range 50 --location "Lublin"
+  $ olx-scraper --query "laptop" --category "elektronika" --min-price 1000 --max-price 2000 --range 50 --location "Lublin"
   $ olx-scraper -q "Serwer" -p 1500 -r 100 -e "uszkodzony,parts"
   $ olx-scraper -u "https://www.olx.pl/elektronika/q-laptop/" -p 300
   $ olx-scraper -q "serwer" --full-text
+
+Categories from olx.pl (for --category):
+${categoryHelpText}
   `);
 
 program.parse();
 const opts = program.opts() as CliOptions;
+const resolvedCategoryPath = resolveCategoryPath(opts.category, olxCategories);
 
 const effectiveMaxPrice = opts.maxPrice !== null ? opts.maxPrice : (opts.price !== null ? opts.price : null);
 
@@ -559,23 +784,29 @@ const startTime = Date.now();
 let statsSeen = 0;
 let statsMatched = 0;
 let statsPage = 0;
+let lastStatsLog = '';
+let lastStatsLogAt = 0;
 
-const statsSpinner = ora({
-  text: 'Starting…',
-  color: 'cyan',
-});
 const updateStats = () => {
   const elapsed = Math.floor((Date.now() - startTime) / 1000);
   const mins = Math.floor(elapsed / 60);
   const secs = elapsed % 60;
   const timeStr = `${mins}:${secs.toString().padStart(2, '0')}`;
-  statsSpinner.text = `page ${statsPage} | ${statsSeen} seen | ${statsMatched} matched | ⏱ ${timeStr}`;
+  const statsLine = `page ${statsPage} | ${statsSeen} seen | ${statsMatched} matched | ⏱ ${timeStr}`;
+  const now = Date.now();
+  if (statsLine === lastStatsLog && now - lastStatsLogAt < 700) return;
+  lastStatsLog = statsLine;
+  lastStatsLogAt = now;
+  liveStatusText = statsLine;
+  renderLiveStatusLine();
 };
-statsSpinner.start();
+
+liveStatusEnabled = true;
 logger.info('Application started', { module: 'app' });
 
 console.log('\n' + chalk.bold.blue('OLX Scraper') + chalk.dim(' — filters:') +
   (opts.query ? chalk.white(` query = ${opts.query}`) : '') +
+  (resolvedCategoryPath ? chalk.cyan(` category = ${resolvedCategoryPath}`) : '') +
   (opts.minPrice !== null ? chalk.cyan(` min price >= ${opts.minPrice} zł`) : '') +
   (effectiveMaxPrice !== null ? chalk.cyan(` max price <= ${effectiveMaxPrice} zł`) : '') +
   (opts.range !== null ? chalk.magenta(` range < ${opts.range} km`) : '') +
@@ -587,6 +818,7 @@ try {
 const { results, totalSeen, pageNum } = await scrape({
     url: opts.url || null,
     query: opts.query || null,
+    category: resolvedCategoryPath,
     cookiesPath: opts.cookies,
     minPrice: opts.minPrice,
     maxPrice: effectiveMaxPrice,
@@ -595,10 +827,16 @@ const { results, totalSeen, pageNum } = await scrape({
     keywords: opts.keywords || opts.include || '',
     excluded: opts.excluded,
     csvFlag: opts.csv,
+    setSeenCount: (seen) => {
+      statsSeen = seen;
+    },
     updateStats,
   });
 
-  statsSpinner.succeed(`Done — scanned ${totalSeen} listings over ${pageNum} page(s)`);
+  updateStats();
+  clearLiveStatusLine();
+  liveStatusEnabled = false;
+  console.log(chalk.green(`✔  Done — scanned ${totalSeen} listings over ${pageNum} page(s)`));
 
   if (!results.length) {
     console.log(chalk.yellow('\nNo listings matched your filters.'));
@@ -646,7 +884,10 @@ const { results, totalSeen, pageNum } = await scrape({
   console.log('');
   logger.info('Application finished successfully', { module: 'app' });
 } catch (err: any) {
-  statsSpinner.fail('Scraper crashed');
+  updateStats();
+  clearLiveStatusLine();
+  liveStatusEnabled = false;
+  console.error(chalk.red('✖  Scraper crashed'));
   logger.error(`Unhandled error: ${err.stack || err.message}`, { module: 'app' });
   console.error(chalk.red(err.message));
   process.exit(1);
