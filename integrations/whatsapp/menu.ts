@@ -19,6 +19,13 @@ const parseNumberOrNull = (raw: string): number | null => {
   return value;
 };
 
+const parsePositiveNumberOrNull = (raw: string): number | null | undefined => {
+  const parsed = parseNumberOrNull(raw);
+  if (parsed === null) return null;
+  if (parsed <= 0) return undefined;
+  return parsed;
+};
+
 const labelForStage = (stage: string): string => {
   switch (stage) {
     case 'set_query':
@@ -57,6 +64,10 @@ const formatSettings = (phone: string) => {
   ].join('\n');
 };
 
+const formatPanel = (title: string, lines: string[]) => {
+  return [`${title}`, '----------------', ...lines].join('\n');
+};
+
 const formatMatch = (index: number, title: string, priceRaw: string, location: string, dist: number | null, duration: number | null, url: string | null) => {
   return [
     `Match ${index}`,
@@ -75,6 +86,9 @@ const parseDetailsIndex = (text: string): number | null => {
   const idx = Number.parseInt(match[1], 10);
   return Number.isFinite(idx) && idx > 0 ? idx : null;
 };
+
+const isBackCommand = (text: string) => text === 'back' || text === 'nav_back_settings';
+const isMainCommand = (text: string) => text === 'home' || text === 'main' || text === 'nav_back_main';
 
 const startScrape = async (client: MetaClient, phone: string, config: WhatsAppConfig) => {
   if (activeRuns.has(phone)) {
@@ -149,22 +163,23 @@ const startScrape = async (client: MetaClient, phone: string, config: WhatsAppCo
   }
 };
 
-const stopScrape = async (client: MetaClient, phone: string) => {
+const stopScrape = async (client: MetaClient, phone: string, contextMessageId?: string) => {
   const running = activeRuns.get(phone);
   if (!running) {
-    await client.sendText(phone, 'No active scrape session is running.');
+    await client.sendText(phone, 'No active scrape session is running.', contextMessageId);
     return;
   }
   running.abort();
-  await client.sendText(phone, 'Stopping scrape. Please wait...');
+  await client.sendText(phone, 'Stopping scrape. Please wait...', contextMessageId);
 };
 
 export const handleMessage = async (client: MetaClient, message: IncomingMessage, config: WhatsAppConfig) => {
   const text = normalizeText(message.text);
   const session = getSession(message.from);
+  const contextMessageId = message.messageId || undefined;
 
   if (text === '/stop') {
-    await stopScrape(client, message.from);
+    await stopScrape(client, message.from, contextMessageId);
     return;
   }
 
@@ -173,17 +188,22 @@ export const handleMessage = async (client: MetaClient, message: IncomingMessage
     const history = getHistory(message.from);
     const run = history[detailsIndex - 1];
     if (!run) {
-      await client.sendText(message.from, `Run ${detailsIndex} was not found. Send "history" first.`);
+      await client.sendText(message.from, `Run ${detailsIndex} was not found. Send "history" first.`, contextMessageId);
       return;
     }
     if (run.matches.length === 0) {
-      await client.sendText(message.from, `Run ${detailsIndex} has no matches.`);
+      await client.sendText(message.from, `Run ${detailsIndex} has no matches.`, contextMessageId);
       return;
     }
 
     await client.sendText(
       message.from,
-      `Run ${detailsIndex} Details\nID: ${run.id}\nStarted: ${run.startedAt}\nMatches: ${run.matches.length}`,
+      formatPanel(`Run ${detailsIndex} Details`, [
+        `ID: ${run.id}`,
+        `Started: ${run.startedAt}`,
+        `Matches: ${run.matches.length}`,
+      ]),
+      contextMessageId,
     );
     for (const [i, match] of run.matches.slice(0, 20).entries()) {
       await client.sendText(
@@ -197,49 +217,94 @@ export const handleMessage = async (client: MetaClient, message: IncomingMessage
     return;
   }
 
+  if (isMainCommand(text)) {
+    session.stage = 'main';
+    updateSession(session);
+    await client.sendMainButtons(message.from, contextMessageId);
+    return;
+  }
+
+  if (isBackCommand(text) || text === 'options' || text === 'nav_cancel_input') {
+    session.stage = 'options';
+    updateSession(session);
+    await client.sendText(message.from, formatSettings(message.from), contextMessageId);
+    await client.sendOptionsList(message.from, contextMessageId);
+    return;
+  }
+
   if (session.stage.startsWith('set_')) {
     const s = session.settings;
+    const rawValue = message.text.trim();
+    let validationError: string | null = null;
+
     switch (session.stage) {
       case 'set_query':
-        s.query = message.text.trim();
+        if (!rawValue) validationError = 'Query cannot be empty.';
+        else s.query = rawValue;
         break;
       case 'set_category':
-        s.category = message.text.trim();
+        if (!rawValue) validationError = 'Category cannot be empty.';
+        else s.category = rawValue;
         break;
       case 'set_min_price':
-        s.minPrice = parseNumberOrNull(message.text);
+        s.minPrice = parsePositiveNumberOrNull(rawValue) ?? null;
+        if (parsePositiveNumberOrNull(rawValue) === undefined) {
+          validationError = 'Minimum price must be a positive number or "none".';
+        }
         break;
       case 'set_max_price':
-        s.maxPrice = parseNumberOrNull(message.text);
+        s.maxPrice = parsePositiveNumberOrNull(rawValue) ?? null;
+        if (parsePositiveNumberOrNull(rawValue) === undefined) {
+          validationError = 'Maximum price must be a positive number or "none".';
+        }
         break;
       case 'set_range':
-        s.range = parseNumberOrNull(message.text);
+        s.range = parsePositiveNumberOrNull(rawValue) ?? null;
+        if (parsePositiveNumberOrNull(rawValue) === undefined) {
+          validationError = 'Range must be a positive number or "none".';
+        }
         break;
       case 'set_location':
-        s.location = message.text.trim();
+        if (!rawValue) validationError = 'Location cannot be empty.';
+        else s.location = rawValue;
         break;
       case 'set_include':
-        s.include = message.text.trim();
+        s.include = rawValue.toLowerCase() === 'none' ? '' : rawValue;
         break;
       case 'set_excluded':
-        s.excluded = message.text.trim();
+        s.excluded = rawValue.toLowerCase() === 'none' ? '' : rawValue;
         break;
       default:
         await client.sendText(message.from, 'Unsupported option stage. Send "options" again.');
         return;
     }
+
+    if (!validationError && s.minPrice !== null && s.maxPrice !== null && s.minPrice > s.maxPrice) {
+      validationError = 'Minimum price cannot be greater than maximum price.';
+    }
+
+    if (validationError) {
+      await client.sendText(
+        message.from,
+        `${validationError}\nSend a valid value, or tap Back/Main Menu.`,
+        contextMessageId,
+      );
+      await client.sendInputActions(message.from, contextMessageId);
+      return;
+    }
+
     session.stage = 'options';
     updateSession(session);
     saveSettings(message.from, session.settings);
-    await client.sendText(message.from, `Saved successfully.\n\n${formatSettings(message.from)}`);
-    await client.sendOptionsList(message.from);
+    await client.sendText(message.from, `Saved successfully.\n\n${formatSettings(message.from)}`, contextMessageId);
+    await client.sendOptionsList(message.from, contextMessageId);
     return;
   }
 
   if (text === 'menu' || text === 'start' || text === 'help') {
     session.stage = 'main';
     updateSession(session);
-    await client.sendMainButtons(message.from);
+    await client.sendMainButtons(message.from, contextMessageId);
     return;
   }
 
@@ -248,22 +313,14 @@ export const handleMessage = async (client: MetaClient, message: IncomingMessage
     return;
   }
 
-  if (text === 'options') {
-    session.stage = 'options';
-    updateSession(session);
-    await client.sendText(message.from, formatSettings(message.from));
-    await client.sendOptionsList(message.from);
-    return;
-  }
-
   if (text === 'history') {
     const history = getHistory(message.from);
     if (history.length === 0) {
-      await client.sendText(message.from, 'No history yet. Start a scrape to generate results.');
+      await client.sendText(message.from, 'No history yet. Start a scrape to generate results.', contextMessageId);
       return;
     }
     const preview = history.slice(0, 5);
-    await client.sendText(message.from, 'Recent Runs');
+    await client.sendText(message.from, formatPanel('Recent Runs', ['Showing last 5 runs.']), contextMessageId);
     for (const [i, run] of preview.entries()) {
       await client.sendText(
         message.from,
@@ -280,10 +337,8 @@ export const handleMessage = async (client: MetaClient, message: IncomingMessage
   if (text.startsWith('set_')) {
     session.stage = text as typeof session.stage;
     updateSession(session);
-    await client.sendText(
-      message.from,
-      `Send a new value for ${labelForStage(text)}.\nUse "none" to clear numeric fields.`,
-    );
+    await client.sendText(message.from, `Update ${labelForStage(text)}\nSend a new value now.\nUse "none" to clear fields.`, contextMessageId);
+    await client.sendInputActions(message.from, contextMessageId);
     return;
   }
 

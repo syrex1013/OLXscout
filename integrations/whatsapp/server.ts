@@ -39,7 +39,7 @@ const extractMessage = (body: any): IncomingMessage | null => {
     ?? '';
   const text = String(message?.text?.body ?? interactiveId).trim();
   if (!text) return null;
-  return { from, text };
+  return { from, text, messageId: String(message?.id ?? '') };
 };
 
 app.get('/webhook', (req, res) => {

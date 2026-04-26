@@ -9,7 +9,7 @@ export class MetaClient {
     this.token = config.accessToken;
   }
 
-  private async send(payload: Record<string, unknown>) {
+  private async send(payload: Record<string, unknown>, contextMessageId?: string) {
     await fetch(this.endpoint, {
       method: 'POST',
       headers: {
@@ -18,27 +18,28 @@ export class MetaClient {
       },
       body: JSON.stringify({
         messaging_product: 'whatsapp',
+        ...(contextMessageId ? { context: { message_id: contextMessageId } } : {}),
         ...payload,
       }),
     });
   }
 
-  async sendText(to: string, text: string) {
+  async sendText(to: string, text: string, contextMessageId?: string) {
     await this.send({
       to,
       type: 'text',
       text: { body: text },
-    });
+    }, contextMessageId);
   }
 
-  async sendMainButtons(to: string) {
+  async sendMainButtons(to: string, contextMessageId?: string) {
     await this.send({
       to,
       type: 'interactive',
       interactive: {
         type: 'button',
         header: { type: 'text', text: 'OLX Scraper Assistant' },
-        body: { text: 'Welcome. Select an action to continue.' },
+        body: { text: 'Select an action to continue.' },
         footer: { text: 'Tip: send "menu" any time to reopen this panel.' },
         action: {
           buttons: [
@@ -48,10 +49,10 @@ export class MetaClient {
           ],
         },
       },
-    });
+    }, contextMessageId);
   }
 
-  async sendOptionsList(to: string) {
+  async sendOptionsList(to: string, contextMessageId?: string) {
     await this.send({
       to,
       type: 'interactive',
@@ -76,9 +77,33 @@ export class MetaClient {
                 { id: 'set_excluded', title: 'Excluded Keywords', description: 'Comma-separated blocked words' },
               ],
             },
+            {
+              title: 'Navigation',
+              rows: [
+                { id: 'nav_back_main', title: 'Back to Main Menu', description: 'Return to main actions panel' },
+              ],
+            },
           ],
         },
       },
-    });
+    }, contextMessageId);
+  }
+
+  async sendInputActions(to: string, contextMessageId?: string) {
+    await this.send({
+      to,
+      type: 'interactive',
+      interactive: {
+        type: 'button',
+        body: { text: 'Choose what you want to do next.' },
+        action: {
+          buttons: [
+            { type: 'reply', reply: { id: 'nav_back_settings', title: 'Back' } },
+            { type: 'reply', reply: { id: 'nav_back_main', title: 'Main Menu' } },
+            { type: 'reply', reply: { id: 'nav_cancel_input', title: 'Cancel' } },
+          ],
+        },
+      },
+    }, contextMessageId);
   }
 }

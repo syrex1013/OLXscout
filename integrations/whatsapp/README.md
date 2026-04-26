@@ -101,6 +101,7 @@ npm run start:whatsapp
 - Run details: send `details <run_number>` (example: `details 1`)
 - Commands:
   - `menu` / `start` / `help` -> open main panel
+  - `back` / `home` -> navigate between settings and main menu
   - `details <n>` -> show detailed matches for run `n`
   - `/stop` -> stop active scraping session
 
@@ -109,3 +110,4 @@ npm run start:whatsapp
 - Bot keeps one active scrape per phone number.
 - Settings and history are persisted in `integrations/whatsapp/data`.
 - Secrets are not logged.
+- WhatsApp Cloud API does not support deleting previously sent bot messages in chat; this integration uses context-aware replies and compact panels to keep chat clean.

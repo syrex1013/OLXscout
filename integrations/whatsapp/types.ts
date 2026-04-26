@@ -35,4 +35,5 @@ export interface BotState {
 export interface IncomingMessage {
   from: string;
   text: string;
+  messageId: string;
 }
